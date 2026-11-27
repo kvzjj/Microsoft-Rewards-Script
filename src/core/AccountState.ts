@@ -2,7 +2,7 @@ import type { Config } from '../config/Config'
 import type { ActivityResult } from '../rewards/types/ActivityResult'
 import type { RewardsState } from '../rewards/types/RewardsState'
 import { activityLabel, activityReason } from '../logging/LogMessage'
-import { activityKey } from '../rewards/shared/ActivityCompletion'
+import { activityKey, NON_FAILURE_REASONS } from '../rewards/shared/ActivityCompletion'
 
 export class AccountDeferredError extends Error {
     constructor(readonly reason: string) {
@@ -52,7 +52,10 @@ export class AccountState {
         }
         this.results.push({ activity, platform, ...result })
         const key = activityKey(activity, result, platform)
-        if (result.status === 'failed' || result.status === 'unconfirmed')
+        if (
+            (result.status === 'failed' || result.status === 'unconfirmed') &&
+            !NON_FAILURE_REASONS.includes(result.reason)
+        )
             this.issues.set(
                 key,
                 `${activityLabel(activity)}${result.title ? ` (${result.title})` : ''}: ${activityReason(result)}`

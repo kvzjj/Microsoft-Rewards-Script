@@ -5,6 +5,15 @@ import { isActivationOutcome } from './ActivationOutcome'
 export type CompletionCategory = 'completed' | 'incomplete' | 'unavailable' | 'not-applicable'
 export type CompletionCounts = Record<'completed' | 'incomplete' | 'unavailable' | 'notApplicable', number>
 
+/** 这些 reason 表示「上游本来没给 / 该区域没有」，不是执行失败。
+ *  记为 unavailable 可以让账号状态保持正常，同时明细里仍然看得到。 */
+export const NON_FAILURE_REASONS: readonly string[] = [
+    'quota-unavailable',
+    'activation-control-missing',
+    'activation-metadata-missing',
+    'claimable-bonus-unknown'
+]
+
 export interface RecordedActivity extends ActivityResult {
     activity: string
     platform?: string | null
@@ -46,6 +55,7 @@ export interface RunCompletion {
 }
 
 export function completionCategory(result: Pick<ActivityResult, 'status' | 'reason'>): CompletionCategory {
+    if (NON_FAILURE_REASONS.includes(result.reason)) return 'unavailable'
     if (result.status === 'failed' || result.status === 'unconfirmed') return 'incomplete'
     if (
         result.status === 'confirmed' ||

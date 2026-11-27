@@ -122,6 +122,18 @@ def parse_lines(lines, records=None):
                 rec.setdefault("email", user)
             continue
 
+        # 搜索汇总行可能是 pointsGained=unknown（脚本没确认到进度），这时用余额差兜底；
+        # 否则分项整日归零，分数全被挤进 other，收益构成图不可信。
+        if title == "SEARCH-BING" and "Completed Bing searches" in msg and "pointsGained=unknown" in msg:
+            mb0 = re.search(r"previousBalance=(\d+)", msg)
+            mc0 = re.search(r"currentBalance=(\d+)", msg)
+            if mb0 and mc0:
+                gain = int(mc0.group(1)) - int(mb0.group(1))
+                if gain > 0:
+                    pk0 = "searchDesktop" if platform == "DESKTOP" else "searchMobile"
+                    rec["search"][pk0] = max(rec["search"][pk0], gain)
+            continue
+
         mp = re.search(r"pointsGained=(-?\d+)", msg)
         if not mp:
             continue
@@ -139,11 +151,12 @@ def parse_lines(lines, records=None):
             rec["offers"][("checkin", f"{date}-{platform}")] = max(
                 rec["offers"].get(("checkin", f"{date}-{platform}"), 0), n)
         elif title == "READ-TO-EARN":
-            if msg.startswith("Completed Read to Earn") or "Read to Earn" in msg:
-                k = (date, user)
-                if k not in read_seen:
-                    read_seen.add(k)
-                    rec["read"] = max(rec["read"], n)
+            # 每次阅读都是 pointsGained=3，按 read= 序号去重后累加（以前只记第一次的 3 分）。
+            mr = re.search(r"read=(\d+)", msg)
+            k = (date, user, mr.group(1) if mr else msg)
+            if k not in read_seen:
+                read_seen.add(k)
+                rec["read"] += n
         elif title == "SEARCH-BING":
             if "Completed Bing searches" in msg or "Search summary" in msg:
                 continue

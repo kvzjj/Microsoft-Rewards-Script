@@ -38,13 +38,20 @@ docker compose --env-file .env -f deploy/local/compose.yaml up -d
 | 提交 | 内容 |
 | --- | --- |
 | `fix(panel): partial 运行不再显示为「异常」` | 账号状态列改读 `lastStatus`：`completed → 正常`、`partial → 部分完成`、`failed → 异常`、`cancelled → 已取消`，悬停显示未确认明细；运行日志表同样映射。control-api `/accounts` 增加 `lastStatus` / `lastReason`，`lastError` 只在失败时返回 |
+| `fix(runtime): 无配额/上游没给 offer 不再判 partial` | `NON_FAILURE_REASONS`（`quota-unavailable`、`activation-control-missing`、`activation-metadata-missing`、`claimable-bonus-unknown`）在 `AccountState.record` 里不再记为 issue，在 `completionCategory` 里归为 `unavailable`；真实失败（如 `activation-not-confirmed`）仍判 `incomplete`。镜像里没有 npm 构建环境时由 `panel/deploy/patch-runtime.py` 把同一修复刷进 `dist/` |
+| `fix(panel): 保存运行计划不再重建容器` | `PUT /panel/schedule` 只写容器 crontab + `schedule.json`；重建容器时 `recreate_in_container` 会把 `CRON_SCHEDULE`/`DISABLE_SCHEDULE` 从 `schedule.json` 带回，重启后 `_apply_saved_schedule()` 再落一次 crontab |
+| `fix(panel): 更新/徽标口径` | 上游统一为 `docker.io/wangxiangya/ms-rewards-v5:5-cn-allinone-docker`；远端摘要改问 registry（与 `RepoDigests` 同口径），首次启动自动登记基线，更新成功后重新登记；`docker pull` 超时 300s → 900s，失败时带出原因且不再静默重建 |
+| `fix(panel): 更新不丢面板修复` | 更新流程改为「拉上游 → `build_derived_image()` 用 `/opt/panel-app` 重打 → 重建」，否则 entrypoint 会用上游的 `/opt/panel-app` 覆盖 `/opt/data` |
+| `fix(panel): 僵尸进程/日志轮转` | 重建容器时加 `--init`（tini 回收 chrome 孙进程）与 `--log-opt max-size=10m,max-file=3`；compose 同步 `init: true` + `logging` |
+| `fix(panel): 统计分项` | `pointsGained=unknown` 的搜索汇总改用余额差兜底；Read to Earn 按 `read=` 序号累加（以前只记第一次的 3 分） |
 
 ## 待办（已知问题）
 
 - `SIGN_IN_METHOD_PICKER` 登录失败：`classifySignInMethod()` 仅靠 SVG 路径签名识别「密码」磁贴，
   页面结构一变就认不出，随后因容器内无 stdin 直接 abort，且不重试。修复思路：磁贴文案兜底匹配
   （密码 / Password / …）+ 该状态重试一次。
-- 「连续成功」列恒为 0：`successStreak` 只统计 `success === true`，`partial` 不计入。
+- 「连续成功」列：运行被判 `partial` 的根因已修（见上表），但历史数据不会回填；
+  想重算请清掉 `config/run-history.json` 或不看历史区间。
 
 ## 注意
 

@@ -18,7 +18,10 @@ FROM ${BASE}
 # 覆盖面板（README 文档页也会一起更新）
 COPY panel/ /opt/panel-app/
 
-RUN python3 -c "import ast,sys; ast.parse(open('/opt/panel-app/server.py').read())" \
+# 运行时补丁：镜像里的 dist/ 是上游编译产物，panel/deploy/patch-runtime.py 把 src/ 的修复
+# 做等价替换刷进去（没有 npm 构建环境也能生效），随后做面源自检。
+RUN python3 /opt/panel-app/deploy/patch-runtime.py /usr/src/microsoft-rewards-script/dist \
+    && python3 -c "import ast,sys; ast.parse(open('/opt/panel-app/server.py').read())" \
     && grep -q 'Rewards 控制台' /opt/panel-app/index.html
 
 LABEL org.opencontainers.image.title="ms-rewards-local"

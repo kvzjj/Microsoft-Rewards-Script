@@ -319,7 +319,7 @@ export class RunCoordinator {
                             success: this.bot.accountIssues.size === 0,
                             status: this.bot.accountIssues.size ? 'partial' : 'completed',
                             error: this.bot.accountIssues.size
-                                ? [...this.bot.accountIssues.values()].join('; ')
+                                ? [...new Set(this.bot.accountIssues.values())].join('; ')
                                 : undefined
                         }
                         accountStats.push(stats)

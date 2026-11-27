@@ -62,6 +62,9 @@ POST   /panel/notify/test       发送测试 {id?}
 
 ## 注意
 
+- `deploy/patch-runtime.py`：镜像里没有 npm 构建环境，运行时的修复靠它把 `src/` 的等价改动刷进 `dist/`
+  （幂等 + `node --check` 校验）。更新镜像时 `build_derived_image()` 会以 `/opt/panel-app` 为构建上下文重打
+  一体化镜像，所以面板与运行时补丁都不会被上游镜像覆盖。
 - `microsoft-rewards-script`（旧 cron 容器）和 `ms-rewards-api` 共用 config/sessions 卷，**不能同时运行**，否则同账号双跑抢积分、易触发风控。
 - `panel.conf`、`env.list`、`notify.json` 含凭据，已在 `.gitignore` 里，别提交。
 - 推送里的密钥保存后回显为 `******`，保存时原样回传即表示“沿用旧值”。

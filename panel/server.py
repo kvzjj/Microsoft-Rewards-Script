@@ -83,8 +83,11 @@ def sh(cmd, timeout=60, env=None):
 
 UPDATE_LOG = "/tmp/ms-update.log"
 UPDATE_STATE = os.path.join(BASE, "update.json")
-BASE_IMAGE = "ghcr.io/thenetsky/microsoft-rewards-script:5"
-DERIVED_IMAGE = "ms-rewards:v5-cn"
+# 本部署跟踪的上游是 fork 的 CN 一体化镜像（运行时 + 中文面板 + docker CLI）。
+# 以前这里是 thenetsky 原版：digest 与本机镜像完全没有可比性，右上角「有新版本」永远不亮。
+BASE_IMAGE = "docker.io/wangxiangya/ms-rewards-v5:5-cn-allinone-docker"
+DERIVED_IMAGE = "ms-rewards:local"
+PANEL_APP = "/opt/panel-app"
 
 
 def _img_digest(ref):
@@ -1170,6 +1173,26 @@ def apply_cron_local(cron, enabled):
     return {"ok": True, "cron": cron if enabled else "disabled"}
 
 
+def _apply_saved_schedule():
+    """容器模式下用 schedule.json 重新落 crontab。
+
+    容器重建后 /var/spool/cron 会重置，entrypoint 只按环境变量写一次；
+    面板里改过的计划靠这里补回，否则更新镜像后计划会静默回到旧值。"""
+    if not IN_CONTAINER:
+        return
+    try:
+        cfg = load_json(SCHED, {})
+        if not isinstance(cfg, dict):
+            return
+        cron = str(cfg.get("cron") or "").strip()
+        if not cron:
+            return
+        res = apply_cron_local(cron, bool(cfg.get("enabled")))
+        log(f"[sched] 应用 schedule.json | cron={cron} | enabled={bool(cfg.get('enabled'))} | ok={res.get('ok')}")
+    except Exception as e:
+        log("[sched] 应用 schedule.json 失败", e)
+
+
 def recreate_in_container(image, timeout=300):
     """一体化镜像内的「重建容器」：用 docker CLI 读自身规格，交给一个脱离本容器的
     短命容器去 rm + run，避免把自己杀掉时动作只做了一半。"""
@@ -1196,13 +1219,27 @@ def recreate_in_container(image, timeout=300):
         k, _, v = ln.strip().partition("=")
         if k:
             env_map[k] = v
+    # 面板里保存的计划以 schedule.json 为准：env.list 在容器启动时会被 entrypoint
+    # 用 ACCOUNT_* 重写，靠它记 CRON_SCHEDULE 会丢。
+    try:
+        sch = load_json(SCHED, {})
+        if isinstance(sch, dict):
+            if str(sch.get("cron") or "").strip():
+                env_map["CRON_SCHEDULE"] = str(sch["cron"]).strip()
+            if "enabled" in sch:
+                env_map["DISABLE_SCHEDULE"] = "0" if sch.get("enabled") else "1"
+    except Exception:
+        pass
     envs = [f"{k}={v}" for k, v in env_map.items()]
     hc = spec.get("HostConfig", {})
     binds = hc.get("Binds") or []
     ports = hc.get("PortBindings") or {}
     restart = (hc.get("RestartPolicy") or {}).get("Name") or "unless-stopped"
 
-    cmd = ["docker", "run", "-d", "--name", name, "--restart", restart]
+    # --init：用 tini 当 PID 1，负责回收 chrome 等孙进程；否则每跑一次任务都会留下僵尸进程。
+    # log-opt：json-file 默认无上限，长期运行要把容器日志按住。
+    cmd = ["docker", "run", "-d", "--init", "--name", name, "--restart", restart,
+           "--log-opt", "max-size=10m", "--log-opt", "max-file=3"]
     for cport, arr in (ports or {}).items():
         for b in (arr or []):
             host_ip = b.get("HostIp") or ""
@@ -1221,8 +1258,18 @@ def recreate_in_container(image, timeout=300):
         " ".join(shlex.quote(x) for x in cmd),
     ]) + "\n"
 
-    rc, out = sh(f"docker pull {shlex.quote(image)}", timeout)
-    pulled = rc == 0
+    # 只有带 registry 的镜像才需要拉取；ms-rewards:local 这类本地标签直接 404，白白报一条失败。
+    if "/" in str(image):
+        rc, out = sh(f"docker pull {shlex.quote(image)}", timeout)
+        pulled = rc == 0
+    else:
+        rc, out, pulled = 0, "", True
+    # 拉取失败时不能只说「使用本地镜像」就算数：这个网络走代理拉 ghcr 要 4 分钟以上，
+    # 超时/失败必须把原因带出来，否则「一键更新」看起来成功、实际还是老镜像。
+    pull_detail = ""
+    if not pulled:
+        tail = [ln for ln in (out or "").strip().splitlines() if ln.strip()]
+        pull_detail = (tail[-1][:160] if tail else "未知原因")
 
     helper = f"ms-rebuild-{int(time.time())}"
     rc2, out2 = sh(
@@ -1233,12 +1280,12 @@ def recreate_in_container(image, timeout=300):
     )
     if rc2 != 0:
         return {"code": rc2, "err": ("重建助手启动失败：" + (out2 or "").strip()[-300:])}
-    return {"code": 0,
+    return {"code": 0, "pulled": pulled,
             "out": f"容器 {name} 将在 3 秒后用 {image} 重建"
-                   + ("" if pulled else "（拉取镜像失败，使用本地镜像）")}
+                   + ("" if pulled else f"（拉取镜像失败：{pull_detail}；使用本地镜像）")}
 
 
-def run_rebuild(timeout=300):
+def run_rebuild(timeout=900):
     if IN_CONTAINER:
         try:
             return recreate_in_container(PANEL_IMAGE, timeout)
@@ -1552,6 +1599,57 @@ def _image_local(tag):
 _REMOTE_CACHE: dict = {}
 
 
+def _registry_ref(tag):
+    """把 ghcr/ docker.io/ 裸名 统一拆成 (registry, repo, tag)。"""
+    ref = str(tag or "")
+    registry = "registry-1.docker.io"
+    for prefix, reg in (("ghcr.io/", "ghcr.io"),
+                        ("docker.io/", "registry-1.docker.io"),
+                        ("registry-1.docker.io/", "registry-1.docker.io")):
+        if ref.startswith(prefix):
+            ref, registry = ref[len(prefix):], reg
+            break
+    else:
+        if "/" not in ref.split(":")[0]:
+            ref = "library/" + ref
+    name, _, ver = ref.partition(":")
+    return registry, name, ver or "latest"
+
+
+def _registry_digest(tag, timeout=20):
+    """registry API 的 manifest 摘要：和镜像 RepoDigests 同一口径，可直接比较。
+
+    `docker manifest inspect` 在多架构镜头上返回的是子 manifest 的 digest，
+    跟 `image inspect .RepoDigests` 的 index digest 对不上，所以改成问 registry 要。"""
+    registry, name, ver = _registry_ref(tag)
+    accept = ",".join([
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    ])
+    token = ""
+    try:
+        req = urllib.request.Request(
+            f"https://{registry}/token?scope=repository:{name}:pull&service={registry}",
+            headers={"User-Agent": "ms-panel"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            token = (json.loads(r.read().decode() or "{}") or {}).get("token") or ""
+    except Exception:
+        token = ""
+    headers = {"Accept": accept, "User-Agent": "ms-panel"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        req = urllib.request.Request(f"https://{registry}/v2/{name}/manifests/{ver}",
+                                     headers=headers, method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            dig = r.headers.get("Docker-Content-Digest") or ""
+        return dig.replace("sha256:", "")[:12]
+    except Exception:
+        return ""
+
+
 def _image_remote(tag, ttl=300):
     """远端镜像 manifest 摘要（需要本机已 docker login ghcr.io，失败返回 None）
     manifest inspect 要 10~20 秒，按 tag 缓存 5 分钟，避免每次打开页面都卡住。"""
@@ -1567,7 +1665,9 @@ def _image_remote(tag, ttl=300):
         ms = d.get("manifests") or []
         archs = {m.get("platform", {}).get("architecture", "?") for m in ms}
         plat = ",".join(sorted(a for a in archs if a in ("amd64", "arm64", "386", "arm")))
-        val = {"tag": tag, "digest": (ms[0]["digest"].replace("sha256:", "")[:12] if ms else ""), "platforms": plat}
+        val = {"tag": tag,
+               "digest": _registry_digest(tag) or (ms[0]["digest"].replace("sha256:", "")[:12] if ms else ""),
+               "platforms": plat}
         _REMOTE_CACHE[tag] = {"at": time.time(), "val": val}
         return val
     except Exception:
@@ -1578,15 +1678,35 @@ DEPLOYED_IMAGE_FILE = os.path.join(BASE, "deployed-image.json")
 _BADGE_KICK: dict = {"thread": None}
 
 
-OFFICIAL_IMAGE = "ghcr.io/thenetsky/microsoft-rewards-script:5"
+OFFICIAL_IMAGE = BASE_IMAGE
+
+
+def record_deployed_digest(image=None, digest=None):
+    """记下「上次确认过的上游摘要」。
+
+    口径必须和 update_badge 里比对的远端摘要一致（_image_remote 取的那个），
+    用镜像的 RepoDigests（index digest）跟远端子 manifest digest 比永远不相等。"""
+    image = image or OFFICIAL_IMAGE
+    if not digest:
+        remote = _image_remote(image, ttl=0) or {}
+        digest = str(remote.get("digest") or "")
+    if not digest:
+        return ""
+    try:
+        save_json(DEPLOYED_IMAGE_FILE,
+                  {"official_digest": digest, "image": image,
+                   "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    except Exception:
+        pass
+    return digest
 
 
 def deployed_image_digest():
-    """同步部署成功后记录的「官方镜像摘要」，用它判断上游有没有出新版。"""
+    """部署基线摘要（部署/更新时写入 deployed-image.json）。"""
     try:
         with open(DEPLOYED_IMAGE_FILE) as f:
             d = json.load(f)
-        return str(d.get("official_digest") or d.get("digest") or "")
+        return str(d.get("official_digest") or d.get("digest") or "").strip()
     except Exception:
         return ""
 
@@ -1619,6 +1739,7 @@ def update_badge():
     return {
         "checking": False,
         "has_update": bool(dep) and bool(digest) and dep != digest,
+        "baseline_missing": not dep,
         "local_version": VERSION,
         "deployed_digest": dep,
         "remote_digest": digest,
@@ -1744,17 +1865,52 @@ def _ct_log(msg):
         pass
 
 
+def build_derived_image(base, tag=DERIVED_IMAGE, timeout=900):
+    """把拉下来的上游镜像 + 本镜像自带的面板/运行时补丁重打成一体化镜像。
+
+    上游镜像里的 /opt/panel-app 是上游的面板；容器启动时 entrypoint 会用它覆盖
+    /opt/data，所以直接拿上游镜像重建 = 面板修复与 runtime 补丁全丢。
+    这里用当前容器的 /opt/panel-app 当构建上下文重打，保持修复。
+    返回 (镜像名, 是否构建成功)。"""
+    ctx = PANEL_APP if os.path.isdir(PANEL_APP) else BASE
+    patch = os.path.join(ctx, "deploy", "patch-runtime.py")
+    df = os.path.join(BASE, "tmp", "Dockerfile.derived")
+    lines = [f"FROM {base}", "COPY . /opt/panel-app/"]
+    if os.path.exists(patch):
+        lines.append("RUN python3 /opt/panel-app/deploy/patch-runtime.py /usr/src/microsoft-rewards-script/dist")
+    try:
+        os.makedirs(os.path.dirname(df), exist_ok=True)
+        with open(df, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception as e:
+        log("[update] 写 Dockerfile 失败", e)
+        return base, False
+    rc, out = sh(f"docker build -t {shlex.quote(tag)} -f {shlex.quote(df)} {shlex.quote(ctx)}", timeout)
+    if rc != 0:
+        log("[update] 重打一体化镜像失败", (out or "").strip()[-300:])
+        return base, False
+    return tag, True
+
+
 def _ct_update_worker(image, recreate):
     try:
         _ct_log(f"拉取镜像 {image}")
         rc, out = sh(f"docker pull {shlex.quote(image)}", 900)
         if rc != 0:
-            _ct_log(f"拉取失败：{(out or '').strip()[-200:]}")
+            _ct_log(f"拉取失败（超时或网络不可达，已放弃更新）：{(out or '').strip()[-200:]}")
             return
         _ct_log("拉取完成")
-        if recreate:
-            res = recreate_in_container(image)
-            _ct_log(f"重建：{res.get('out') or res.get('err')}")
+        record_deployed_digest(image)
+        if not recreate:
+            return
+        target, built = build_derived_image(image)
+        if built:
+            _ct_log(f"已基于新镜像重打 {target}（面板修复已带上）")
+        else:
+            _ct_log("重打一体化镜像失败，仅拉取（已放弃重建，避免丢失面板修复）")
+            return
+        res = recreate_in_container(target)
+        _ct_log(f"重建：{res.get('out') or res.get('err')}")
     except Exception as e:
         _ct_log(f"更新异常：{e}")
     finally:
@@ -2701,7 +2857,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/panel/update/check":
             # 只检查：拉一下官方镜像，比对 digest 是否比本地派生镜像新
-            rc, out = sh(f"docker pull -q {BASE_IMAGE}", timeout=300)
+            rc, out = sh(f"docker pull -q {BASE_IMAGE}", timeout=900)
             if rc != 0:
                 return self.send_json(502, {"ok": False, "error": "拉取官方镜像失败（网络？）", "detail": out.strip()[-300:]})
             cur = _img_digest(DERIVED_IMAGE)
@@ -2806,14 +2962,15 @@ class Handler(BaseHTTPRequestHandler):
                 os.environ["CRON_SCHEDULE"] = cfg["cron"]
                 os.environ["DISABLE_SCHEDULE"] = "0" if cfg["enabled"] else "1"
                 # 先直接在容器内落 crontab（无 docker CLI 的裸一体化镜像靠这条立即生效）
+                # 只改计划不需要重建容器：写 crontab 立即生效，同时落 schedule.json，
+                # 下一次重建（如更新镜像）时由 recreate_in_container 把 CRON_SCHEDULE 带回去。
                 local = apply_cron_local(cfg["cron"], cfg["enabled"])
+                if local.get("ok"):
+                    return self.send_json(200, {"ok": True, "schedule": cfg, "applied": local,
+                                                "message": "已写入容器 crontab 并立即生效（无需重建容器）"})
                 res = recreate_in_container(PANEL_IMAGE)
-                if res.get("code") == 0 and local.get("ok"):
-                    msg = "已写入容器 cron 并重建，唯一调度生效"
-                elif local.get("ok"):
-                    msg = "已直接写入容器 crontab 并立即生效（本机无需重建）"
-                else:
-                    msg = "写入容器 crontab 失败：" + str(local.get("err") or res.get("err") or "未知")
+                msg = ("crontab 写入失败，已重建容器（按 CRON_SCHEDULE 生效）" if res.get("code") == 0
+                       else "写入容器 crontab 失败：" + str(local.get("err") or res.get("err") or "未知"))
                 return self.send_json(200, {"ok": True, "schedule": cfg, "rebuild": res,
                                             "applied": local, "message": msg})
             return self.send_json(200, {"ok": True, "schedule": cfg})
@@ -2920,6 +3077,10 @@ def main():
     _rotate_runlog()
     if not os.path.exists(SCHED):
         save_json(SCHED, {"enabled": True, "cron": "0 7 * * *"})
+    _apply_saved_schedule()
+    # 首次部署（或清过数据）时把当前上游摘要登记为基线，否则「有新版本」永远不会亮
+    if IN_CONTAINER and not deployed_image_digest():
+        threading.Thread(target=lambda: record_deployed_digest(), daemon=True).start()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     threading.Thread(target=account_sched_loop, daemon=True).start()
     threading.Thread(target=rewards_loop, daemon=True).start()

@@ -16,6 +16,13 @@ services:
         container_name: ms-rewards
         restart: unless-stopped
         stop_grace_period: 60s
+        # tini 当 PID 1：回收 chrome 等孙进程（不然每次运行都留僵尸）
+        init: true
+        logging:
+            driver: json-file
+            options:
+                max-size: '10m'
+                max-file: '3'
         env_file:
             - ../../.env
         environment:
